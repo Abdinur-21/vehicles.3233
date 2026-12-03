@@ -1,0 +1,14 @@
+{
+  "name": "giirgiir-transport",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Private fleet and transport management portal",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js && node --check app.js && node --check translations/en.js && node --check translations/so.js",
+    "test": "node --test"
+  }
+}

@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: giirgiir-transport
+    runtime: node
+    plan: starter
+    buildCommand: npm run check
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: false
+    disk:
+      name: giirgiir-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GIIRGIIR_DB_PATH
+        value: /var/data/giirgiir.sqlite
+      - key: GIIRGIIR_BOOTSTRAP_USERNAME
+        value: owner
+      - key: GIIRGIIR_BOOTSTRAP_DISPLAY_NAME
+        value: Adan Hussein Ali
+      - key: GIIRGIIR_BOOTSTRAP_PASSWORD
+        sync: false

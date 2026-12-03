@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7f6">
+  <title>GIIRGIIR Transport — Fleet management</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="translations/en.js"></script>
+  <script src="translations/so.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <section class="login-shell" id="login-shell">
+    <header class="login-topbar">
+      <a class="brand login-brand" href="#" aria-label="GIIRGIIR Transport home" data-i18n-aria-label="app.homeAria">
+        <span class="brand-mark">G</span>
+        <span><strong>GIIRGIIR</strong><small data-i18n="app.brandTagline">FLEET MANAGEMENT</small></span>
+      </a>
+      <label class="language-control"><span data-i18n="app.language">Language</span><select id="login-language-select" aria-label="Language" data-i18n-aria-label="app.language"><option value="en">English (EN)</option><option value="so">Soomaali (SO)</option></select></label>
+    </header>
+    <main class="login-main">
+      <section class="login-card">
+        <div class="brand-mark login-mark">G</div>
+        <p class="eyebrow" data-i18n="auth.privatePortal">PRIVATE MANAGEMENT PORTAL</p>
+        <h1 data-i18n="auth.signInTitle">Sign in to GIIRGIIR Transport</h1>
+        <p class="page-subtitle" data-i18n="auth.signInHelp">Use your authorized account to access fleet records.</p>
+        <form id="login-form" novalidate>
+          <label class="form-field"><span data-i18n="auth.username">Username</span><input id="login-username" name="username" type="text" autocomplete="username" maxlength="48" required></label>
+          <label class="form-field"><span data-i18n="auth.password">Password</span><input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
+          <p class="form-error" id="login-error" role="alert"></p>
+          <button class="button button-primary login-submit" id="login-submit" type="submit" data-i18n="auth.signIn">Sign in</button>
+        </form>
+      </section>
+    </main>
+    <footer class="login-footer">GIIRGIIR Transport · <span data-i18n="auth.privateAccess">Authorized accounts only</span></footer>
+  </section>
+
+  <div class="app-shell is-hidden" id="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#" aria-label="GIIRGIIR Transport home" data-i18n-aria-label="app.homeAria">
+        <span class="brand-mark">G</span>
+        <span><strong>GIIRGIIR</strong><small data-i18n="app.brandTagline">FLEET MANAGEMENT</small></span>
+      </a>
+      <div class="workspace-label" data-i18n="app.workspace">WORKSPACE</div>
+      <div class="business-switch"><span class="business-icon">G</span><span><strong>GIIRGIIR Transport</strong><small data-i18n="app.workspaceName">Fleet workspace</small></span><span class="chevron">⌄</span></div>
+      <nav class="primary-nav" id="primary-nav" aria-label="Main navigation" data-i18n-aria-label="app.navigationAria"></nav>
+      <div class="sidebar-bottom">
+        <div class="help-card"><span class="help-icon">?</span><div><strong data-i18n="app.helpTitle">Need a hand?</strong><small data-i18n="app.helpText">Get help with your fleet</small></div><span class="chevron">↗</span></div>
+        <div class="profile">
+          <div class="avatar">GT</div>
+          <div class="profile-copy"><strong id="profile-name"></strong><small id="profile-role"></small></div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="breadcrumb"><span>GIIRGIIR Transport</span><span class="crumb-slash">/</span><strong id="page-crumb">Overview</strong></div>
+        <div class="top-actions">
+          <label class="language-control"><span data-i18n="app.language">Language</span><select id="language-select" aria-label="Language" data-i18n-aria-label="app.language"><option value="en">English (EN)</option><option value="so">Soomaali (SO)</option></select></label>
+          <div class="session-identity"><strong id="current-user-name"></strong><small id="current-user-role"></small></div>
+          <button class="icon-button notification-button" aria-label="Notifications" data-i18n-aria-label="app.notifications">♧<span class="notification-dot"></span></button>
+          <button class="button button-quiet account-button" id="account-button" data-i18n="auth.account">Account</button>
+          <button class="button button-quiet sign-out-button" id="logout-button" data-i18n="auth.signOut">Sign out</button>
+          <div class="avatar top-avatar">GT</div>
+        </div>
+      </header>
+
+      <section class="page-content">
+        <div class="page-heading">
+          <div><p class="eyebrow" id="page-eyebrow"></p><h1 id="page-title"></h1><p class="page-subtitle" id="page-subtitle"></p></div>
+          <button class="button button-primary" id="add-record"><span class="plus">＋</span><span id="add-label">Add record</span></button>
+        </div>
+        <div id="view-root"></div>
+      </section>
+      <footer class="footer"><span>GIIRGIIR Transport <span class="footer-dot">·</span> <span data-i18n="app.footerDemo">Local-only setup · roles are not authentication</span></span><span data-i18n="app.footerStorage">Records are saved in the local database</span></footer>
+    </main>
+  </div>
+
+  <dialog id="record-dialog" class="record-dialog">
+    <form id="record-form" method="dialog" novalidate>
+      <div class="dialog-heading"><div><p class="eyebrow" id="dialog-eyebrow"></p><h2 id="dialog-title"></h2></div><button type="button" class="icon-button close-dialog" aria-label="Close dialog" data-i18n-aria-label="dialog.close">×</button></div>
+      <div class="form-grid" id="form-fields"></div>
+      <p class="form-error" id="form-error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="button button-quiet close-dialog" data-i18n="dialog.cancel">Cancel</button><button type="submit" class="button button-primary" data-i18n="dialog.save">Save record</button></div>
+    </form>
+  </dialog>
+  <dialog id="history-dialog" class="history-dialog">
+    <div class="history-dialog-content">
+      <div class="dialog-heading"><div><p class="eyebrow" data-i18n="history.profile">PROFILE HISTORY</p><h2 id="history-title"></h2><p id="history-subtitle" class="page-subtitle"></p></div><button type="button" class="icon-button close-dialog close-history-dialog" aria-label="Close dialog" data-i18n-aria-label="dialog.close">×</button></div>
+      <div id="history-dialog-body"></div>
+      <div class="dialog-actions"><button type="button" class="button button-quiet close-history-dialog" data-i18n="dialog.close">Close</button></div>
+    </div>
+  </dialog>
+  <dialog id="account-dialog" class="history-dialog">
+    <div class="history-dialog-content">
+      <div class="dialog-heading">
+        <div><p class="eyebrow" data-i18n="auth.accountSettings">ACCOUNT SETTINGS</p><h2 data-i18n="auth.account">Account</h2></div>
+        <button type="button" class="icon-button close-dialog close-account-dialog" aria-label="Close dialog" data-i18n-aria-label="dialog.close">×</button>
+      </div>
+      <form id="password-change-form" novalidate>
+        <h3 data-i18n="auth.changePassword">Change password</h3>
+        <div class="form-grid">
+          <label class="form-field"><span data-i18n="auth.currentPassword">Current password</span><input name="currentPassword" type="password" autocomplete="current-password" required></label>
+          <label class="form-field"><span data-i18n="auth.newPassword">New password (12+ characters)</span><input name="newPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+          <label class="form-field"><span data-i18n="auth.confirmPassword">Confirm new password</span><input name="confirmPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+        </div>
+        <p class="form-error" id="password-error" role="alert"></p>
+        <div class="dialog-actions"><button class="button button-primary" type="submit" data-i18n="auth.updatePassword">Update password</button></div>
+      </form>
+      <section id="owner-user-panel" class="account-user-panel is-hidden">
+        <h3 data-i18n="auth.userManagement">Authorized accounts</h3>
+        <form id="user-create-form" novalidate>
+          <div class="form-grid">
+            <label class="form-field"><span data-i18n="auth.displayName">Full name</span><input name="displayName" type="text" maxlength="120" required></label>
+            <label class="form-field"><span data-i18n="auth.username">Username</span><input name="username" type="text" minlength="3" maxlength="48" required></label>
+            <label class="form-field"><span data-i18n="auth.role">Account role</span><select name="role" id="user-role"><option value="manager" data-i18n="role.manager">Manager</option><option value="driver" data-i18n="role.driver">Driver</option></select></label>
+            <label class="form-field is-hidden" id="user-driver-field"><span data-i18n="auth.linkedDriver">Linked driver</span><select name="driverId" id="user-driver"></select></label>
+            <label class="form-field full"><span data-i18n="auth.initialPassword">Temporary password (12+ characters)</span><input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+          </div>
+          <p class="form-error" id="user-create-error" role="alert"></p>
+          <div class="dialog-actions"><button class="button button-primary" type="submit" data-i18n="auth.createAccount">Create account</button></div>
+        </form>
+        <div id="managed-users" class="managed-users" aria-live="polite"></div>
+      </section>
+      <div class="dialog-actions"><button type="button" class="button button-quiet close-account-dialog" data-i18n="dialog.close">Close</button></div>
+    </div>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
