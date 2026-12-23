@@ -2,7 +2,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { DatabaseSync } = require("node:sqlite");
+const { createDatabase, postgresSchema } = require("./database");
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, "data");
@@ -195,16 +195,17 @@ function optionalNumber(value, field) {
   return requiredNumber(value, field);
 }
 
-function requireRecord(statement, id, type) {
-  const record = statement.get(id);
+async function requireRecord(statement, id, type) {
+  const record = await statement.get(id);
   if (!record) throw new HttpError(404, "NOT_FOUND", `${type} was not found.`);
   return record;
 }
 
-function transaction(callback) {
+async function transaction(callback) {
+  if (database.kind === "postgres") return database.transaction(callback);
   database.exec("BEGIN IMMEDIATE");
   try {
-    const result = callback();
+    const result = await callback();
     database.exec("COMMIT");
     return result;
   } catch (error) {
@@ -213,9 +214,15 @@ function transaction(callback) {
   }
 }
 
-fs.mkdirSync(path.dirname(DATABASE_PATH), { recursive: true });
-const database = new DatabaseSync(DATABASE_PATH);
-database.exec(fs.readFileSync(path.join(ROOT, "server", "schema.sql"), "utf8"));
+const database = createDatabase({ databaseUrl: process.env.DATABASE_URL, databasePath: DATABASE_PATH });
+
+async function initializeDatabase() {
+  let schema = fs.readFileSync(path.join(ROOT, "server", "schema.sql"), "utf8");
+  if (database.kind === "postgres") {
+    schema = postgresSchema(schema);
+  }
+  await database.exec(schema);
+}
 
 function hashPassword(password, salt = crypto.randomBytes(16)) {
   return {
@@ -248,8 +255,8 @@ function checkedUsername(value) {
   return username;
 }
 
-function ensureBootstrapOwner() {
-  if (database.prepare("SELECT 1 FROM auth_users LIMIT 1").get()) return;
+async function ensureBootstrapOwner() {
+  if (await database.prepare("SELECT 1 FROM auth_users LIMIT 1").get()) return;
   const password = process.env.GIIRGIIR_BOOTSTRAP_PASSWORD;
   if (!password) {
     throw new Error("No login account exists. Set GIIRGIIR_BOOTSTRAP_PASSWORD to a unique password of at least 12 characters.");
@@ -259,7 +266,7 @@ function ensureBootstrapOwner() {
   const checked = checkedPassword(password);
   const credential = hashPassword(checked);
   const timestamp = now();
-  database.prepare(`
+  await database.prepare(`
     INSERT INTO auth_users (id, username, display_name, role, driver_id, password_salt, password_hash, created_at, updated_at)
     VALUES (?, ?, ?, 'owner', NULL, ?, ?, ?, ?)
   `).run(makeId("user"), username, displayName, credential.salt, credential.hash, timestamp, timestamp);
@@ -278,38 +285,38 @@ function publicUser(row) {
   };
 }
 
-function findSession(request) {
+async function findSession(request) {
   const cookies = String(request.headers.cookie || "").split(";");
   const cookie = cookies.map((part) => part.trim()).find((part) => part.startsWith(`${SESSION_COOKIE}=`));
   const token = cookie?.slice(SESSION_COOKIE.length + 1);
   if (!token || !/^[A-Za-z0-9_-]{40,60}$/.test(token)) return null;
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
-  const session = database.prepare(`
+  const session = await database.prepare(`
     SELECT s.token_hash, s.csrf_token, u.*, d.name AS driver_name
     FROM auth_sessions s JOIN auth_users u ON u.id = s.user_id
     LEFT JOIN drivers d ON d.id = u.driver_id
     WHERE s.token_hash = ? AND s.expires_at > ?
   `).get(tokenHash, now());
   if (!session || !session.active) {
-    database.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").run(tokenHash);
+    await database.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").run(tokenHash);
     return null;
   }
   return { tokenHash, csrfToken: session.csrf_token, user: publicUser(session) };
 }
 
-function requireSession(request) {
-  const session = findSession(request);
+async function requireSession(request) {
+  const session = await findSession(request);
   if (!session) throw new HttpError(401, "AUTH_REQUIRED", "Sign in to continue.");
   return session;
 }
 
-function createSession(userId) {
+async function createSession(userId) {
   const token = crypto.randomBytes(32).toString("base64url");
   const csrfToken = crypto.randomBytes(32).toString("base64url");
   const timestamp = now();
   const expiresAt = new Date(Date.now() + SESSION_LIFETIME_MS).toISOString();
-  database.prepare("DELETE FROM auth_sessions WHERE expires_at <= ?").run(timestamp);
-  database.prepare("INSERT INTO auth_sessions (token_hash, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)")
+  await database.prepare("DELETE FROM auth_sessions WHERE expires_at <= ?").run(timestamp);
+  await database.prepare("INSERT INTO auth_sessions (token_hash, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)")
     .run(crypto.createHash("sha256").update(token).digest("hex"), userId, csrfToken, expiresAt, timestamp);
   return { token, csrfToken, expiresAt };
 }
@@ -375,59 +382,60 @@ function recordLoginFailure(username) {
   }
 }
 
-function normalizeNewUser(body) {
+async function normalizeNewUser(body) {
   const username = checkedUsername(body.username);
   const displayName = requiredText(body.displayName, "Display name", 120);
   const role = requiredText(body.role, "Role", 20);
   if (!["manager", "driver"].includes(role)) throw new HttpError(400, "INVALID_ROLE", "Choose manager or driver.");
   const driverId = role === "driver" ? requiredText(body.driverId, "Driver", 80) : null;
   if (driverId) {
-    requireRecord(database.prepare("SELECT id FROM drivers WHERE id = ?"), driverId, "Driver");
-    if (database.prepare("SELECT 1 FROM auth_users WHERE driver_id = ?").get(driverId)) {
+    await requireRecord(database.prepare("SELECT id FROM drivers WHERE id = ?"), driverId, "Driver");
+    if (await database.prepare("SELECT 1 FROM auth_users WHERE driver_id = ?").get(driverId)) {
       throw new HttpError(409, "DRIVER_ACCOUNT_EXISTS", "This driver already has a login account.");
     }
   }
   return { username, displayName, role, driverId, password: checkedPassword(body.password) };
 }
 
-function listAuthUsers() {
-  return database.prepare(`
+async function listAuthUsers() {
+  return (await database.prepare(`
     SELECT u.id, u.username, u.display_name, u.role, u.driver_id, u.active, d.name AS driver_name
     FROM auth_users u LEFT JOIN drivers d ON d.id = u.driver_id
-    ORDER BY CASE u.role WHEN 'owner' THEN 0 WHEN 'manager' THEN 1 ELSE 2 END, u.username COLLATE NOCASE
-  `).all().map(publicUser);
+    ORDER BY CASE u.role WHEN 'owner' THEN 0 WHEN 'manager' THEN 1 ELSE 2 END, LOWER(u.username)
+  `).all()).map(publicUser);
 }
 
-function createAuthUser(body) {
-  const user = normalizeNewUser(body);
+async function createAuthUser(body) {
+  const user = await normalizeNewUser(body);
   const credential = hashPassword(user.password);
   const timestamp = now();
   const id = makeId("user");
   try {
-    database.prepare(`
+    await database.prepare(`
       INSERT INTO auth_users (id, username, display_name, role, driver_id, password_salt, password_hash, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, user.username, user.displayName, user.role, user.driverId, credential.salt, credential.hash, timestamp, timestamp);
   } catch (error) {
-    if (error.code === "ERR_SQLITE_ERROR" && /UNIQUE constraint failed: auth_users.username/i.test(error.message)) {
+    if ((error.code === "ERR_SQLITE_ERROR" && /UNIQUE constraint failed: auth_users.username/i.test(error.message))
+      || (error.code === "23505" && error.constraint === "auth_users_username_key")) {
       throw new HttpError(409, "USERNAME_EXISTS", "That username is already in use.");
     }
     throw error;
   }
-  return listAuthUsers().find((item) => item.id === id);
+  return (await listAuthUsers()).find((item) => item.id === id);
 }
 
-function resetAuthPassword(id, password) {
-  const user = requireRecord(database.prepare("SELECT id FROM auth_users WHERE id = ?"), id, "Account");
+async function resetAuthPassword(id, password) {
+  const user = await requireRecord(database.prepare("SELECT id FROM auth_users WHERE id = ?"), id, "Account");
   const credential = hashPassword(checkedPassword(password));
-  database.prepare("UPDATE auth_users SET password_salt = ?, password_hash = ?, updated_at = ? WHERE id = ?")
+  await database.prepare("UPDATE auth_users SET password_salt = ?, password_hash = ?, updated_at = ? WHERE id = ?")
     .run(credential.salt, credential.hash, now(), user.id);
-  database.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(user.id);
+  await database.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(user.id);
 }
 
-function seedCounties() {
+async function seedCounties() {
   const statement = database.prepare("INSERT INTO counties (code, name_en, name_so) VALUES (?, ?, ?) ON CONFLICT(code) DO UPDATE SET name_en = excluded.name_en, name_so = excluded.name_so");
-  for (const county of COUNTIES) statement.run(...county);
+  for (const county of COUNTIES) await statement.run(...county);
 }
 
 function vehicleIdFor(registration) {
@@ -438,46 +446,43 @@ function driverIdFor(registration) {
   return `driver_${registration.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`;
 }
 
-function setCurrentAssignment(vehicleId, driverId) {
-  const currentVehicleAssignment = database.prepare("SELECT id, driver_id FROM vehicle_assignments WHERE vehicle_id = ? AND ended_at IS NULL").get(vehicleId);
+async function setCurrentAssignment(vehicleId, driverId) {
+  const currentVehicleAssignment = await database.prepare("SELECT id, driver_id FROM vehicle_assignments WHERE vehicle_id = ? AND ended_at IS NULL").get(vehicleId);
   if (currentVehicleAssignment?.driver_id === driverId) return;
   const timestamp = now();
   if (currentVehicleAssignment) {
-    database.prepare("UPDATE vehicle_assignments SET ended_at = ? WHERE id = ?").run(timestamp, currentVehicleAssignment.id);
+    await database.prepare("UPDATE vehicle_assignments SET ended_at = ? WHERE id = ?").run(timestamp, currentVehicleAssignment.id);
   }
   if (!driverId) return;
 
-  const currentDriverAssignment = database.prepare("SELECT id FROM vehicle_assignments WHERE driver_id = ? AND ended_at IS NULL").get(driverId);
+  const currentDriverAssignment = await database.prepare("SELECT id FROM vehicle_assignments WHERE driver_id = ? AND ended_at IS NULL").get(driverId);
   if (currentDriverAssignment) {
-    database.prepare("UPDATE vehicle_assignments SET ended_at = ? WHERE id = ?").run(timestamp, currentDriverAssignment.id);
+    await database.prepare("UPDATE vehicle_assignments SET ended_at = ? WHERE id = ?").run(timestamp, currentDriverAssignment.id);
   }
-  database.prepare("INSERT INTO vehicle_assignments (id, vehicle_id, driver_id, started_at) VALUES (?, ?, ?, ?)").run(makeId("assignment"), vehicleId, driverId, timestamp);
+  await database.prepare("INSERT INTO vehicle_assignments (id, vehicle_id, driver_id, started_at) VALUES (?, ?, ?, ?)").run(makeId("assignment"), vehicleId, driverId, timestamp);
 }
 
-function seedFleet() {
-  const insertDriver = database.prepare("INSERT OR IGNORE INTO drivers (id, name, phone, status, created_at, updated_at) VALUES (?, ?, ?, 'Active', ?, ?)");
+async function seedFleet() {
+  const insertDriver = database.prepare("INSERT INTO drivers (id, name, phone, status, created_at, updated_at) VALUES (?, ?, ?, 'Active', ?, ?) ON CONFLICT(id) DO NOTHING");
   const insertVehicle = database.prepare(`
     INSERT INTO vehicles (id, registration, vehicle_type, original_photo_requested, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(registration) DO NOTHING
   `);
-  transaction(() => {
+  await transaction(async () => {
     for (const [registration, vehicleType, driverName, phone] of INITIAL_FLEET) {
       const timestamp = now();
       const driverId = driverIdFor(registration);
-      insertDriver.run(driverId, driverName, phone, timestamp, timestamp);
-      const vehicleCreated = insertVehicle.run(vehicleIdFor(registration), registration, vehicleType, ["KDW-391G", "KDQ-890L"].includes(registration) ? 1 : 0, timestamp, timestamp).changes > 0;
-      const vehicle = database.prepare("SELECT id FROM vehicles WHERE registration = ?").get(registration);
-      if (vehicleCreated) setCurrentAssignment(vehicle.id, driverId);
+      await insertDriver.run(driverId, driverName, phone, timestamp, timestamp);
+      const vehicleCreated = (await insertVehicle.run(vehicleIdFor(registration), registration, vehicleType, ["KDW-391G", "KDQ-890L"].includes(registration) ? 1 : 0, timestamp, timestamp)).changes > 0;
+      const vehicle = await database.prepare("SELECT id FROM vehicles WHERE registration = ?").get(registration);
+      if (vehicleCreated) await setCurrentAssignment(vehicle.id, driverId);
     }
   });
 }
 
-seedCounties();
-seedFleet();
-
-function insertActivity(activityKey, entityKey, vehicleId = null, details = "", amount = null) {
-  database.prepare(`
+async function insertActivity(activityKey, entityKey, vehicleId = null, details = "", amount = null) {
+  await database.prepare(`
     INSERT INTO activity_log (id, date, activity, activity_key, entity_key, vehicle_id, details, amount, created_at)
     VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)
   `).run(makeId("activity"), localDate(), activityKey, entityKey, vehicleId || null, optionalText(details, 1000), amount, now());
@@ -508,13 +513,13 @@ const VEHICLE_SELECT = `
   LEFT JOIN vehicle_photos p ON p.vehicle_id = v.id
 `;
 
-function getVehicle(id) {
-  const row = database.prepare(`${VEHICLE_SELECT} WHERE v.id = ?`).get(id);
+async function getVehicle(id) {
+  const row = await database.prepare(`${VEHICLE_SELECT} WHERE v.id = ?`).get(id);
   return row ? serializeVehicle(row) : null;
 }
 
-function listVehicles() {
-  return database.prepare(`${VEHICLE_SELECT} ORDER BY v.registration`).all().map(serializeVehicle);
+async function listVehicles() {
+  return (await database.prepare(`${VEHICLE_SELECT} ORDER BY v.registration`).all()).map(serializeVehicle);
 }
 
 const DRIVER_SELECT = `
@@ -536,27 +541,29 @@ function serializeDriver(row) {
   };
 }
 
-function getDriver(id) {
-  const row = database.prepare(`${DRIVER_SELECT} WHERE d.id = ?`).get(id);
+async function getDriver(id) {
+  const row = await database.prepare(`${DRIVER_SELECT} WHERE d.id = ?`).get(id);
   return row ? serializeDriver(row) : null;
 }
 
-function listDrivers() {
-  return database.prepare(`${DRIVER_SELECT} ORDER BY d.name COLLATE NOCASE`).all().map(serializeDriver);
+async function listDrivers() {
+  return (await database.prepare(`${DRIVER_SELECT} ORDER BY LOWER(d.name)`).all()).map(serializeDriver);
 }
 
-function listCounties() {
-  return database.prepare("SELECT code, name_en AS nameEn, name_so AS nameSo FROM counties ORDER BY rowid").all();
+async function listCounties() {
+  const counties = await database.prepare('SELECT code, name_en AS "nameEn", name_so AS "nameSo" FROM counties').all();
+  const countyOrder = new Map(COUNTIES.map(([code], index) => [code, index]));
+  return counties.sort((left, right) => countyOrder.get(left.code) - countyOrder.get(right.code));
 }
 
-function county(code) {
-  const result = database.prepare("SELECT code, name_en AS nameEn, name_so AS nameSo FROM counties WHERE code = ?").get(code);
+async function county(code) {
+  const result = await database.prepare('SELECT code, name_en AS "nameEn", name_so AS "nameSo" FROM counties WHERE code = ?').get(code);
   if (!result) throw new HttpError(400, "INVALID_COUNTY", "Select a valid county.");
   return result;
 }
 
-function docsForTrip(tripId) {
-  return database.prepare("SELECT id, original_name AS name, content_type AS contentType, size, created_at AS createdAt FROM trip_documents WHERE trip_id = ? ORDER BY created_at").all(tripId).map((doc) => ({
+async function docsForTrip(tripId) {
+  return (await database.prepare('SELECT id, original_name AS name, content_type AS "contentType", size, created_at AS "createdAt" FROM trip_documents WHERE trip_id = ? ORDER BY created_at').all(tripId)).map((doc) => ({
     ...doc,
     downloadUrl: `/api/trips/${encodeURIComponent(tripId)}/documents/${encodeURIComponent(doc.id)}`
   }));
@@ -570,7 +577,7 @@ const TRIP_SELECT = `
   JOIN counties dc ON dc.code = t.destination_county
 `;
 
-function serializeTrip(row) {
+async function serializeTrip(row) {
   const route = `${row.pickup_location}, ${row.pickup_county_name} → ${row.destination_location}, ${row.destination_county_name}`;
   const balance = Math.max(0, Number(row.transport_charge) - Number(row.amount_paid));
   const totalExpenses = Number(row.fuel_expenses) + Number(row.other_expenses);
@@ -613,22 +620,23 @@ function serializeTrip(row) {
     route,
     status: row.status,
     notes: row.notes,
-    documents: docsForTrip(row.id),
+    documents: await docsForTrip(row.id),
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
 }
 
-function getTrip(id) {
-  const row = database.prepare(`${TRIP_SELECT} WHERE t.id = ?`).get(id);
+async function getTrip(id) {
+  const row = await database.prepare(`${TRIP_SELECT} WHERE t.id = ?`).get(id);
   return row ? serializeTrip(row) : null;
 }
 
-function listTrips() {
-  return database.prepare(`${TRIP_SELECT} ORDER BY t.departure_date DESC, t.created_at DESC`).all().map(serializeTrip);
+async function listTrips() {
+  const rows = await database.prepare(`${TRIP_SELECT} ORDER BY t.departure_date DESC, t.created_at DESC`).all();
+  return Promise.all(rows.map(serializeTrip));
 }
 
-function serializeGeneric(resource, row) {
+async function serializeGeneric(resource, row) {
   const config = GENERIC_RESOURCES[resource];
   const result = { id: row.id };
   for (const [key, column] of config.fields.map(([apiKey, column]) => [apiKey, column])) {
@@ -640,16 +648,17 @@ function serializeGeneric(resource, row) {
     result.entityKey = row.entity_key;
   }
   if (resource === "income" && result.tripId) {
-    const linkedTrip = database.prepare("SELECT reference FROM trips WHERE id = ?").get(result.tripId);
+    const linkedTrip = await database.prepare("SELECT reference FROM trips WHERE id = ?").get(result.tripId);
     result.tripReference = linkedTrip?.reference || "";
   }
   return result;
 }
 
-function listGeneric(resource) {
+async function listGeneric(resource) {
   const config = GENERIC_RESOURCES[resource];
   if (!config) throw new HttpError(404, "NOT_FOUND", "Resource was not found.");
-  return database.prepare(`SELECT * FROM ${config.table} ORDER BY ${config.order}`).all().map((row) => serializeGeneric(resource, row));
+  const rows = await database.prepare(`SELECT * FROM ${config.table} ORDER BY ${config.order}`).all();
+  return Promise.all(rows.map((row) => serializeGeneric(resource, row)));
 }
 
 function sanitizeDriverTrip(trip) {
@@ -660,19 +669,23 @@ function sanitizeDriverTrip(trip) {
   return safeTrip;
 }
 
-function bootstrapData(user) {
-  const data = {
-    vehicles: listVehicles(),
-    drivers: listDrivers(),
-    trips: listTrips(),
-    counties: listCounties()
-  };
-  for (const resource of Object.keys(GENERIC_RESOURCES)) {
-    data[resource] = user.role === "driver" ? [] : listGeneric(resource);
-  }
+async function bootstrapData(user) {
+  const [vehicles, drivers, trips, counties] = await Promise.all([
+    listVehicles(),
+    listDrivers(),
+    listTrips(),
+    listCounties()
+  ]);
+  const data = { vehicles, drivers, trips, counties };
+  const resources = Object.keys(GENERIC_RESOURCES);
+  const records = user.role === "driver"
+    ? resources.map(() => [])
+    : await Promise.all(resources.map((resource) => listGeneric(resource)));
+  resources.forEach((resource, index) => { data[resource] = records[index]; });
   data.settings = { routingConfigured: Boolean(process.env.GOOGLE_MAPS_API_KEY) };
   if (user.role === "driver") {
-    const vehicleIds = new Set(database.prepare("SELECT vehicle_id FROM vehicle_assignments WHERE driver_id = ? AND ended_at IS NULL").all(user.driverId).map((row) => row.vehicle_id));
+    const assignments = await database.prepare("SELECT vehicle_id FROM vehicle_assignments WHERE driver_id = ? AND ended_at IS NULL").all(user.driverId);
+    const vehicleIds = new Set(assignments.map((row) => row.vehicle_id));
     data.vehicles = data.vehicles.filter((vehicle) => vehicleIds.has(vehicle.id));
     data.drivers = data.drivers.filter((driver) => driver.id === user.driverId);
     data.trips = data.trips.filter((trip) => trip.driverId === user.driverId).map(sanitizeDriverTrip);
@@ -691,18 +704,18 @@ function validatePhoto(photo) {
   return { name, contentType, contents };
 }
 
-function saveVehiclePhoto(vehicleId, photo) {
+async function saveVehiclePhoto(vehicleId, photo) {
   const file = validatePhoto(photo);
   if (!file) return;
-  const existing = database.prepare("SELECT id FROM vehicle_photos WHERE vehicle_id = ?").get(vehicleId);
+  const existing = await database.prepare("SELECT id FROM vehicle_photos WHERE vehicle_id = ?").get(vehicleId);
   if (existing) throw new HttpError(409, "PHOTO_ALREADY_EXISTS", "An uploaded vehicle photo is protected from replacement.");
-  database.prepare(`
+  await database.prepare(`
     INSERT INTO vehicle_photos (id, vehicle_id, original_name, content_type, size, contents, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(makeId("photo"), vehicleId, file.name, file.contentType, file.contents.length, file.contents, now());
 }
 
-function normalizeVehicle(body) {
+async function normalizeVehicle(body) {
   const registration = requiredText(body.registration, "Registration", 20).toUpperCase();
   const vehicleType = requiredText(body.vehicleType, "Vehicle type", 50);
   if (!VEHICLE_TYPES.has(vehicleType)) throw new HttpError(400, "INVALID_VEHICLE_TYPE", "Select a supported vehicle type.");
@@ -713,7 +726,7 @@ function normalizeVehicle(body) {
   const status = body.status || "Active";
   if (!["Active", "In service", "Idle"].includes(status)) throw new HttpError(400, "INVALID_STATUS", "Select a valid vehicle status.");
   const driverId = body.driverId ? requiredText(body.driverId, "Driver", 80) : null;
-  if (driverId) requireRecord(database.prepare("SELECT id FROM drivers WHERE id = ?"), driverId, "Driver");
+  if (driverId) await requireRecord(database.prepare("SELECT id FROM drivers WHERE id = ?"), driverId, "Driver");
   return {
     registration,
     vehicleType,
@@ -724,67 +737,67 @@ function normalizeVehicle(body) {
   };
 }
 
-function saveVehicle(body, id = null) {
-  const vehicle = normalizeVehicle(body);
-  const existing = id ? requireRecord(database.prepare("SELECT id FROM vehicles WHERE id = ?"), id, "Vehicle") : null;
-  const duplicate = database.prepare("SELECT id FROM vehicles WHERE registration = ? AND id != ?").get(vehicle.registration, id || "");
+async function saveVehicle(body, id = null) {
+  const vehicle = await normalizeVehicle(body);
+  const existing = id ? await requireRecord(database.prepare("SELECT id FROM vehicles WHERE id = ?"), id, "Vehicle") : null;
+  const duplicate = await database.prepare("SELECT id FROM vehicles WHERE registration = ? AND id != ?").get(vehicle.registration, id || "");
   if (duplicate) throw new HttpError(409, "DUPLICATE_REGISTRATION", "A vehicle with this registration already exists.");
   const vehicleId = id || makeId("vehicle");
-  transaction(() => {
+  await transaction(async () => {
     if (existing) {
-      database.prepare(`
+      await database.prepare(`
         UPDATE vehicles SET registration = ?, vehicle_type = ?, make_model = ?, year = ?, status = ?, updated_at = ?
         WHERE id = ?
       `).run(vehicle.registration, vehicle.vehicleType, vehicle.makeModel, vehicle.year, vehicle.status, now(), vehicleId);
     } else {
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO vehicles (id, registration, vehicle_type, make_model, year, status, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(vehicleId, vehicle.registration, vehicle.vehicleType, vehicle.makeModel, vehicle.year, vehicle.status, now(), now());
     }
-    setCurrentAssignment(vehicleId, vehicle.driverId);
-    saveVehiclePhoto(vehicleId, body.photo);
-    insertActivity(existing ? "activity.updated" : "activity.added", "section.vehicles.singular", vehicleId, vehicle.registration);
+    await setCurrentAssignment(vehicleId, vehicle.driverId);
+    await saveVehiclePhoto(vehicleId, body.photo);
+    await insertActivity(existing ? "activity.updated" : "activity.added", "section.vehicles.singular", vehicleId, vehicle.registration);
   });
   return getVehicle(vehicleId);
 }
 
-function normalizeDriver(body) {
+async function normalizeDriver(body) {
   const name = requiredText(body.name, "Driver name", 120);
   const phone = body.phone === "" || body.phone === undefined || body.phone === null ? null : requiredText(body.phone, "Phone number", 40);
   const license = optionalText(body.license, 80);
   const status = body.status || "Active";
   if (!["Active", "On leave", "Inactive"].includes(status)) throw new HttpError(400, "INVALID_STATUS", "Select a valid driver status.");
   const vehicleId = body.vehicleId ? requiredText(body.vehicleId, "Vehicle", 80) : null;
-  if (vehicleId) requireRecord(database.prepare("SELECT id FROM vehicles WHERE id = ?"), vehicleId, "Vehicle");
+  if (vehicleId) await requireRecord(database.prepare("SELECT id FROM vehicles WHERE id = ?"), vehicleId, "Vehicle");
   return { name, phone, license, status, vehicleId };
 }
 
-function saveDriver(body, id = null) {
-  const driver = normalizeDriver(body);
-  const existing = id ? requireRecord(database.prepare("SELECT id FROM drivers WHERE id = ?"), id, "Driver") : null;
+async function saveDriver(body, id = null) {
+  const driver = await normalizeDriver(body);
+  const existing = id ? await requireRecord(database.prepare("SELECT id FROM drivers WHERE id = ?"), id, "Driver") : null;
   const driverId = id || makeId("driver");
-  transaction(() => {
+  await transaction(async () => {
     if (existing) {
-      database.prepare("UPDATE drivers SET name = ?, phone = ?, license = ?, status = ?, updated_at = ? WHERE id = ?")
+      await database.prepare("UPDATE drivers SET name = ?, phone = ?, license = ?, status = ?, updated_at = ? WHERE id = ?")
         .run(driver.name, driver.phone, driver.license, driver.status, now(), driverId);
     } else {
-      database.prepare("INSERT INTO drivers (id, name, phone, license, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      await database.prepare("INSERT INTO drivers (id, name, phone, license, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .run(driverId, driver.name, driver.phone, driver.license, driver.status, now(), now());
     }
-    if (driver.vehicleId) setCurrentAssignment(driver.vehicleId, driverId);
+    if (driver.vehicleId) await setCurrentAssignment(driver.vehicleId, driverId);
     else {
-      const current = database.prepare("SELECT vehicle_id FROM vehicle_assignments WHERE driver_id = ? AND ended_at IS NULL").get(driverId);
-      if (current) setCurrentAssignment(current.vehicle_id, null);
+      const current = await database.prepare("SELECT vehicle_id FROM vehicle_assignments WHERE driver_id = ? AND ended_at IS NULL").get(driverId);
+      if (current) await setCurrentAssignment(current.vehicle_id, null);
     }
-    insertActivity(existing ? "activity.updated" : "activity.added", "section.drivers.singular", driver.vehicleId, driver.name);
+    await insertActivity(existing ? "activity.updated" : "activity.added", "section.drivers.singular", driver.vehicleId, driver.name);
   });
   return getDriver(driverId);
 }
 
-function nextTripReference() {
+async function nextTripReference() {
   const year = new Date().getFullYear();
-  const result = database.prepare(`
+  const result = await database.prepare(`
     INSERT INTO trip_counters (year, last_value) VALUES (?, 1)
     ON CONFLICT(year) DO UPDATE SET last_value = last_value + 1
     RETURNING last_value
@@ -792,21 +805,21 @@ function nextTripReference() {
   return `GTR-${year}-${String(result.last_value).padStart(5, "0")}`;
 }
 
-function normalizeTrip(body, existing = null) {
+async function normalizeTrip(body, existing = null) {
   const vehicleId = requiredText(body.vehicleId, "Vehicle", 80);
   const driverId = requiredText(body.driverId, "Driver", 80);
-  const vehicle = requireRecord(database.prepare("SELECT * FROM vehicles WHERE id = ?"), vehicleId, "Vehicle");
-  const driver = requireRecord(database.prepare("SELECT * FROM drivers WHERE id = ?"), driverId, "Driver");
+  const vehicle = await requireRecord(database.prepare("SELECT * FROM vehicles WHERE id = ?"), vehicleId, "Vehicle");
+  const driver = await requireRecord(database.prepare("SELECT * FROM drivers WHERE id = ?"), driverId, "Driver");
   if (!existing || existing.vehicle_id !== vehicleId || existing.driver_id !== driverId) {
-    const assignment = database.prepare("SELECT driver_id FROM vehicle_assignments WHERE vehicle_id = ? AND ended_at IS NULL").get(vehicleId);
+    const assignment = await database.prepare("SELECT driver_id FROM vehicle_assignments WHERE vehicle_id = ? AND ended_at IS NULL").get(vehicleId);
     if (!assignment || assignment.driver_id !== driverId) {
       throw new HttpError(409, "DRIVER_ASSIGNMENT_MISMATCH", "Assign this driver to the selected vehicle before creating the trip.");
     }
   }
   const pickupCounty = requiredText(body.pickupCounty, "Pickup county", 80);
   const destinationCounty = requiredText(body.destinationCounty, "Destination county", 80);
-  county(pickupCounty);
-  county(destinationCounty);
+  await county(pickupCounty);
+  await county(destinationCounty);
   const distanceStatus = body.distanceStatus || "manual";
   if (!["manual", "estimated", "verified"].includes(distanceStatus)) throw new HttpError(400, "INVALID_DISTANCE_STATUS", "Select a valid distance status.");
   const cargoType = requiredText(body.cargoType, "Cargo type", 60);
@@ -862,14 +875,14 @@ function validateTripFiles(files) {
   });
 }
 
-function saveTrip(body, id = null) {
-  const previous = id ? requireRecord(database.prepare("SELECT * FROM trips WHERE id = ?"), id, "Trip") : null;
-  const trip = normalizeTrip(body, previous);
+async function saveTrip(body, id = null) {
+  const previous = id ? await requireRecord(database.prepare("SELECT * FROM trips WHERE id = ?"), id, "Trip") : null;
+  const trip = await normalizeTrip(body, previous);
   const files = validateTripFiles(body.documents);
   const tripId = id || makeId("trip");
-  transaction(() => {
+  await transaction(async () => {
     if (previous) {
-      database.prepare(`
+      await database.prepare(`
         UPDATE trips SET vehicle_id = ?, vehicle_registration = ?, vehicle_type = ?, driver_id = ?, driver_name = ?, driver_phone = ?,
           pickup_county = ?, pickup_location = ?, destination_county = ?, destination_location = ?, departure_date = ?, delivery_date = ?,
           distance_km = ?, distance_status = ?, distance_source = ?, cargo_type = ?, cargo_description = ?, cargo_quantity = ?,
@@ -883,14 +896,14 @@ function saveTrip(body, id = null) {
         trip.status, trip.notes, now(), tripId
       );
     } else {
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO trips (id, reference, vehicle_id, vehicle_registration, vehicle_type, driver_id, driver_name, driver_phone,
           pickup_county, pickup_location, destination_county, destination_location, departure_date, delivery_date,
           distance_km, distance_status, distance_source, cargo_type, cargo_description, cargo_quantity, cargo_unit, customer,
           transport_charge, amount_paid, fuel_expenses, other_expenses, status, notes, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        tripId, nextTripReference(), trip.vehicleId, trip.vehicleRegistration, trip.vehicleType, trip.driverId, trip.driverName, trip.driverPhone,
+        tripId, await nextTripReference(), trip.vehicleId, trip.vehicleRegistration, trip.vehicleType, trip.driverId, trip.driverName, trip.driverPhone,
         trip.pickupCounty, trip.pickupLocation, trip.destinationCounty, trip.destinationLocation, trip.departureDate, trip.deliveryDate,
         trip.distanceKm, trip.distanceStatus, trip.distanceSource, trip.cargoType, trip.cargoDescription, trip.cargoQuantity,
         trip.cargoUnit, trip.customer, trip.transportCharge, trip.amountPaid, trip.fuelExpenses, trip.otherExpenses,
@@ -898,13 +911,13 @@ function saveTrip(body, id = null) {
       );
     }
     const insertDocument = database.prepare("INSERT INTO trip_documents (id, trip_id, original_name, content_type, size, contents, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
-    for (const file of files) insertDocument.run(makeId("document"), tripId, file.name, file.contentType, file.contents.length, file.contents, now());
-    insertActivity(previous ? "activity.updated" : "activity.added", "section.trips.singular", trip.vehicleId, previous?.reference || "");
+    for (const file of files) await insertDocument.run(makeId("document"), tripId, file.name, file.contentType, file.contents.length, file.contents, now());
+    await insertActivity(previous ? "activity.updated" : "activity.added", "section.trips.singular", trip.vehicleId, previous?.reference || "");
   });
   return getTrip(tripId);
 }
 
-function serializeGenericInput(resource, body, existing = null) {
+async function serializeGenericInput(resource, body, existing = null) {
   const config = GENERIC_RESOURCES[resource];
   if (!config) throw new HttpError(404, "NOT_FOUND", "Resource was not found.");
   const values = {};
@@ -919,56 +932,56 @@ function serializeGenericInput(resource, body, existing = null) {
     else if (type === "optionalText") values[column] = raw ? optionalText(raw, 200) : null;
     else values[column] = optionalText(raw, 1200);
   }
-  if (values.vehicle_id) requireRecord(database.prepare("SELECT id FROM vehicles WHERE id = ?"), values.vehicle_id, "Vehicle");
-  if (values.trip_id) requireRecord(database.prepare("SELECT id FROM trips WHERE id = ?"), values.trip_id, "Trip");
+  if (values.vehicle_id) await requireRecord(database.prepare("SELECT id FROM vehicles WHERE id = ?"), values.vehicle_id, "Vehicle");
+  if (values.trip_id) await requireRecord(database.prepare("SELECT id FROM trips WHERE id = ?"), values.trip_id, "Trip");
   if (resource === "debts" && values.balance > values.amount) throw new HttpError(400, "DEBT_BALANCE_EXCEEDS_AMOUNT", "Balance due cannot exceed the original amount.");
   return values;
 }
 
-function saveGeneric(resource, body, id = null) {
+async function saveGeneric(resource, body, id = null) {
   const config = GENERIC_RESOURCES[resource];
   if (!config) throw new HttpError(404, "NOT_FOUND", "Resource was not found.");
-  const previous = id ? requireRecord(database.prepare(`SELECT * FROM ${config.table} WHERE id = ?`), id, resource) : null;
-  const values = serializeGenericInput(resource, body, previous);
+  const previous = id ? await requireRecord(database.prepare(`SELECT * FROM ${config.table} WHERE id = ?`), id, resource) : null;
+  const values = await serializeGenericInput(resource, body, previous);
   const recordId = id || makeId(resource);
-  transaction(() => {
+  await transaction(async () => {
     if (previous) {
       const columns = Object.keys(values);
       const set = columns.map((column) => `${column} = ?`).join(", ");
-      database.prepare(`UPDATE ${config.table} SET ${set} WHERE id = ?`).run(...columns.map((column) => values[column]), recordId);
+      await database.prepare(`UPDATE ${config.table} SET ${set} WHERE id = ?`).run(...columns.map((column) => values[column]), recordId);
     } else {
       const columns = ["id", ...Object.keys(values), "created_at"];
       const placeholders = columns.map(() => "?").join(", ");
-      database.prepare(`INSERT INTO ${config.table} (${columns.join(", ")}) VALUES (${placeholders})`)
+      await database.prepare(`INSERT INTO ${config.table} (${columns.join(", ")}) VALUES (${placeholders})`)
         .run(recordId, ...Object.values(values), now());
     }
-    if (resource !== "activity") insertActivity(previous ? "activity.updated" : "activity.added", `section.${resource}.singular`, values.vehicle_id, values.description || values.customer || "");
+    if (resource !== "activity") await insertActivity(previous ? "activity.updated" : "activity.added", `section.${resource}.singular`, values.vehicle_id, values.description || values.customer || "");
   });
-  return serializeGeneric(resource, database.prepare(`SELECT * FROM ${config.table} WHERE id = ?`).get(recordId));
+  return serializeGeneric(resource, await database.prepare(`SELECT * FROM ${config.table} WHERE id = ?`).get(recordId));
 }
 
-function deleteResource(resource, id) {
+async function deleteResource(resource, id) {
   if (resource === "vehicles" || resource === "drivers" || resource === "trips") {
     const statement = resource === "vehicles" ? database.prepare("SELECT * FROM vehicles WHERE id = ?")
       : resource === "drivers" ? database.prepare("SELECT * FROM drivers WHERE id = ?")
         : database.prepare("SELECT * FROM trips WHERE id = ?");
-    const record = requireRecord(statement, id, resource);
+    const record = await requireRecord(statement, id, resource);
     const label = record.registration || record.name || record.reference;
-    transaction(() => {
+    await transaction(async () => {
       const table = resource === "vehicles" ? "vehicles" : resource === "drivers" ? "drivers" : "trips";
-      database.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
-      insertActivity("activity.deleted", `section.${resource}.singular`, resource === "vehicles" ? null : record.vehicle_id || null, label);
+      await database.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
+      await insertActivity("activity.deleted", `section.${resource}.singular`, resource === "vehicles" ? null : record.vehicle_id || null, label);
     });
     return;
   }
   const config = GENERIC_RESOURCES[resource];
   if (!config) throw new HttpError(404, "NOT_FOUND", "Resource was not found.");
-  const record = requireRecord(database.prepare(`SELECT * FROM ${config.table} WHERE id = ?`), id, resource);
-  database.prepare(`DELETE FROM ${config.table} WHERE id = ?`).run(id);
-  if (resource !== "activity") insertActivity("activity.deleted", `section.${resource}.singular`, record.vehicle_id, record.description || record.customer || "");
+  const record = await requireRecord(database.prepare(`SELECT * FROM ${config.table} WHERE id = ?`), id, resource);
+  await database.prepare(`DELETE FROM ${config.table} WHERE id = ?`).run(id);
+  if (resource !== "activity") await insertActivity("activity.deleted", `section.${resource}.singular`, record.vehicle_id, record.description || record.customer || "");
 }
 
-function reportTrips(search) {
+async function reportTrips(search) {
   const filters = [];
   const parameters = [];
   const filterMap = [
@@ -997,7 +1010,8 @@ function reportTrips(search) {
     parameters.push(requiredDate(to, "End date"));
   }
   const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
-  const trips = database.prepare(`${TRIP_SELECT} ${where} ORDER BY t.departure_date DESC, t.created_at DESC`).all(...parameters).map(serializeTrip);
+  const rows = await database.prepare(`${TRIP_SELECT} ${where} ORDER BY t.departure_date DESC, t.created_at DESC`).all(...parameters);
+  const trips = await Promise.all(rows.map(serializeTrip));
   return {
     metrics: {
       tripCount: trips.length,
@@ -1010,30 +1024,30 @@ function reportTrips(search) {
   };
 }
 
-function vehicleHistory(id) {
-  const vehicle = getVehicle(id);
+async function vehicleHistory(id) {
+  const vehicle = await getVehicle(id);
   if (!vehicle) throw new HttpError(404, "NOT_FOUND", "Vehicle was not found.");
-  const assignments = database.prepare(`
+  const assignments = (await database.prepare(`
     SELECT a.started_at, a.ended_at, d.id AS driver_id, d.name, d.phone
     FROM vehicle_assignments a JOIN drivers d ON d.id = a.driver_id
     WHERE a.vehicle_id = ? ORDER BY a.started_at DESC
-  `).all(id).map((row) => ({ driverId: row.driver_id, driverName: row.name, driverPhone: row.phone, startedAt: row.started_at, endedAt: row.ended_at }));
-  const trips = listTrips().filter((trip) => trip.vehicleId === id);
+  `).all(id)).map((row) => ({ driverId: row.driver_id, driverName: row.name, driverPhone: row.phone, startedAt: row.started_at, endedAt: row.ended_at }));
+  const trips = (await listTrips()).filter((trip) => trip.vehicleId === id);
   return { vehicle, currentDriver: assignments.find((item) => !item.endedAt) || null, assignments, trips };
 }
 
-function driverHistory(id) {
-  const driver = getDriver(id);
+async function driverHistory(id) {
+  const driver = await getDriver(id);
   if (!driver) throw new HttpError(404, "NOT_FOUND", "Driver was not found.");
-  const assignments = database.prepare(`
+  const assignments = (await database.prepare(`
     SELECT a.started_at, a.ended_at, v.id AS vehicle_id, v.registration, v.vehicle_type
     FROM vehicle_assignments a JOIN vehicles v ON v.id = a.vehicle_id
     WHERE a.driver_id = ? ORDER BY a.started_at DESC
-  `).all(id).map((row) => ({ vehicleId: row.vehicle_id, registration: row.registration, vehicleType: row.vehicle_type, startedAt: row.started_at, endedAt: row.ended_at }));
-  const trips = listTrips().filter((trip) => trip.driverId === id);
+  `).all(id)).map((row) => ({ vehicleId: row.vehicle_id, registration: row.registration, vehicleType: row.vehicle_type, startedAt: row.started_at, endedAt: row.ended_at }));
+  const trips = (await listTrips()).filter((trip) => trip.driverId === id);
   const countyCodes = new Set(trips.flatMap((trip) => [trip.pickupCounty, trip.destinationCounty]));
-  const countiesTravelled = listCounties().filter((item) => countyCodes.has(item.code));
-  const allowances = database.prepare("SELECT id, date, amount, notes FROM driver_allowances WHERE driver_id = ? ORDER BY date DESC").all(id);
+  const countiesTravelled = (await listCounties()).filter((item) => countyCodes.has(item.code));
+  const allowances = await database.prepare("SELECT id, date, amount, notes FROM driver_allowances WHERE driver_id = ? ORDER BY date DESC").all(id);
   return {
     driver,
     currentVehicle: assignments.find((item) => !item.endedAt) || null,
@@ -1107,8 +1121,8 @@ function sendDownload(response, record) {
 async function calculateRoadDistance(body) {
   const apiKey = process.env.GOOGLE_MAPS_API_KEY;
   if (!apiKey) throw new HttpError(503, "ROUTING_NOT_CONFIGURED", "Automatic road routing is not configured; enter the distance manually.");
-  const originCounty = county(requiredText(body.pickupCounty, "Pickup county", 80));
-  const destinationCounty = county(requiredText(body.destinationCounty, "Destination county", 80));
+  const originCounty = await county(requiredText(body.pickupCounty, "Pickup county", 80));
+  const destinationCounty = await county(requiredText(body.destinationCounty, "Destination county", 80));
   const origin = `${requiredText(body.pickupLocation, "Pickup location", 240)}, ${originCounty.nameEn}, Kenya`;
   const destination = `${requiredText(body.destinationLocation, "Destination location", 240)}, ${destinationCounty.nameEn}, Kenya`;
   let response;
@@ -1147,7 +1161,7 @@ async function calculateRoadDistance(body) {
   };
 }
 
-function listVehiclePhoto(id) {
+async function listVehiclePhoto(id) {
   return database.prepare("SELECT original_name, content_type, size, contents FROM vehicle_photos WHERE vehicle_id = ?").get(id);
 }
 
@@ -1155,8 +1169,9 @@ function requireRole(user, roles) {
   if (!roles.includes(user.role)) throw new HttpError(403, "ACCESS_DENIED", "Your account cannot access this operation.");
 }
 
-function currentDriverVehicleIds(driverId) {
-  return new Set(database.prepare("SELECT vehicle_id FROM vehicle_assignments WHERE driver_id = ? AND ended_at IS NULL").all(driverId).map((row) => row.vehicle_id));
+async function currentDriverVehicleIds(driverId) {
+  const assignments = await database.prepare("SELECT vehicle_id FROM vehicle_assignments WHERE driver_id = ? AND ended_at IS NULL").all(driverId);
+  return new Set(assignments.map((row) => row.vehicle_id));
 }
 
 function sanitizeDriverRecord(resource, record) {
@@ -1187,7 +1202,7 @@ async function handleApi(request, response, url, session) {
     const username = typeof body.username === "string" ? body.username.trim().slice(0, 48).toLowerCase() : "";
     const password = typeof body.password === "string" && body.password.length <= 128 ? body.password : "";
     if (loginIsLocked(username)) throw new HttpError(429, "LOGIN_RATE_LIMITED", "Too many sign-in attempts. Try again later.");
-    const account = database.prepare(`
+    const account = await database.prepare(`
       SELECT u.*, d.name AS driver_name
       FROM auth_users u LEFT JOIN drivers d ON d.id = u.driver_id
       WHERE u.username = ?
@@ -1202,7 +1217,7 @@ async function handleApi(request, response, url, session) {
       throw new HttpError(401, "INVALID_CREDENTIALS", "Username or password is incorrect.");
     }
     loginFailures.delete(username);
-    const authSession = createSession(account.id);
+    const authSession = await createSession(account.id);
     setSessionCookie(response, authSession.token);
     sendJson(response, 200, {
       authenticated: true,
@@ -1212,19 +1227,19 @@ async function handleApi(request, response, url, session) {
     return;
   }
   if (request.method === "POST" && url.pathname === "/api/auth/logout") {
-    database.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").run(session.tokenHash);
+    await database.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").run(session.tokenHash);
     clearSessionCookie(response);
     sendJson(response, 200, { ok: true });
     return;
   }
   if (request.method === "PUT" && url.pathname === "/api/auth/password") {
     const body = await readJson(request);
-    const account = database.prepare("SELECT id, password_salt, password_hash FROM auth_users WHERE id = ?").get(user.id);
+    const account = await database.prepare("SELECT id, password_salt, password_hash FROM auth_users WHERE id = ?").get(user.id);
     if (!passwordMatches(typeof body.currentPassword === "string" ? body.currentPassword : "", account.password_salt, account.password_hash)) {
       throw new HttpError(401, "CURRENT_PASSWORD_INVALID", "Current password is incorrect.");
     }
-    resetAuthPassword(user.id, body.newPassword);
-    const authSession = createSession(user.id);
+    await resetAuthPassword(user.id, body.newPassword);
+    const authSession = await createSession(user.id);
     setSessionCookie(response, authSession.token);
     sendJson(response, 200, { ok: true, csrfToken: authSession.csrfToken });
     return;
@@ -1232,42 +1247,42 @@ async function handleApi(request, response, url, session) {
   if (url.pathname === "/api/auth/users") {
     requireRole(user, ["owner"]);
     if (request.method === "GET") {
-      sendJson(response, 200, { users: listAuthUsers() });
+      sendJson(response, 200, { users: await listAuthUsers() });
       return;
     }
     if (request.method === "POST") {
-      sendJson(response, 201, { user: createAuthUser(await readJson(request)) });
+      sendJson(response, 201, { user: await createAuthUser(await readJson(request)) });
       return;
     }
   }
   if (resource === "auth" && resourceId === "users" && subresource && request.method === "PATCH") {
     requireRole(user, ["owner"]);
-    const target = requireRecord(database.prepare("SELECT id, role, active FROM auth_users WHERE id = ?"), subresource, "Account");
+    const target = await requireRecord(database.prepare("SELECT id, role, active FROM auth_users WHERE id = ?"), subresource, "Account");
     const body = await readJson(request);
     if (typeof body.active !== "boolean") throw new HttpError(400, "INVALID_ACCOUNT_STATUS", "Choose whether this account is active.");
     if (!body.active && target.id === user.id) throw new HttpError(400, "CANNOT_DISABLE_SELF", "You cannot deactivate your own account.");
     if (!body.active && target.role === "owner") {
-      const activeOwners = database.prepare("SELECT COUNT(*) AS count FROM auth_users WHERE role = 'owner' AND active = 1").get().count;
+      const activeOwners = (await database.prepare("SELECT COUNT(*) AS count FROM auth_users WHERE role = 'owner' AND active = 1").get()).count;
       if (activeOwners <= 1) throw new HttpError(409, "LAST_OWNER", "At least one active owner account is required.");
     }
-    database.prepare("UPDATE auth_users SET active = ?, updated_at = ? WHERE id = ?").run(body.active ? 1 : 0, now(), target.id);
-    if (!body.active) database.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(target.id);
-    sendJson(response, 200, { users: listAuthUsers() });
+    await database.prepare("UPDATE auth_users SET active = ?, updated_at = ? WHERE id = ?").run(body.active ? 1 : 0, now(), target.id);
+    if (!body.active) await database.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(target.id);
+    sendJson(response, 200, { users: await listAuthUsers() });
     return;
   }
   if (resource === "auth" && resourceId === "users" && subresource && subId === "password" && request.method === "POST") {
     requireRole(user, ["owner"]);
     const body = await readJson(request);
-    resetAuthPassword(subresource, body.password);
+    await resetAuthPassword(subresource, body.password);
     sendJson(response, 200, { ok: true });
     return;
   }
   if (request.method === "GET" && url.pathname === "/api/bootstrap") {
-    sendJson(response, 200, bootstrapData(user));
+    sendJson(response, 200, await bootstrapData(user));
     return;
   }
   if (request.method === "GET" && url.pathname === "/api/counties") {
-    sendJson(response, 200, listCounties());
+    sendJson(response, 200, await listCounties());
     return;
   }
   if (request.method === "POST" && url.pathname === "/api/routing/distance") {
@@ -1278,26 +1293,26 @@ async function handleApi(request, response, url, session) {
   }
   if (request.method === "GET" && url.pathname === "/api/reports/trips") {
     requireRole(user, ["owner", "manager"]);
-    sendJson(response, 200, reportTrips(url.searchParams));
+    sendJson(response, 200, await reportTrips(url.searchParams));
     return;
   }
   if (request.method === "GET" && resource === "vehicles" && resourceId && subresource === "photo") {
-    if (user.role === "driver" && !currentDriverVehicleIds(user.driverId).has(resourceId)) {
+    if (user.role === "driver" && !(await currentDriverVehicleIds(user.driverId)).has(resourceId)) {
       throw new HttpError(403, "ACCESS_DENIED", "Your account cannot access this vehicle photo.");
     }
-    const photo = listVehiclePhoto(resourceId);
+    const photo = await listVehiclePhoto(resourceId);
     if (!photo) throw new HttpError(404, "FILE_NOT_FOUND", "Vehicle photo was not found.");
     sendDownload(response, photo);
     return;
   }
   if (request.method === "GET" && resource === "vehicles" && resourceId && subresource === "history") {
     requireRole(user, ["owner", "manager"]);
-    sendJson(response, 200, vehicleHistory(resourceId));
+    sendJson(response, 200, await vehicleHistory(resourceId));
     return;
   }
   if (request.method === "GET" && resource === "drivers" && resourceId && subresource === "history") {
     if (user.role === "driver" && resourceId !== user.driverId) throw new HttpError(403, "ACCESS_DENIED", "Your account cannot access this driver history.");
-    const history = driverHistory(resourceId);
+    const history = await driverHistory(resourceId);
     if (user.role === "driver") {
       history.trips = history.trips.map(sanitizeDriverTrip);
       history.allowances = [];
@@ -1307,19 +1322,19 @@ async function handleApi(request, response, url, session) {
   }
   if (request.method === "GET" && resource === "trips" && resourceId && subresource === "documents" && subId) {
     if (user.role === "driver") throw new HttpError(403, "ACCESS_DENIED", "Trip documents are not available to driver accounts.");
-    const file = database.prepare("SELECT original_name, content_type, size, contents FROM trip_documents WHERE id = ? AND trip_id = ?").get(subId, resourceId);
+    const file = await database.prepare("SELECT original_name, content_type, size, contents FROM trip_documents WHERE id = ? AND trip_id = ?").get(subId, resourceId);
     sendDownload(response, file);
     return;
   }
   if (resource === "trips" && resourceId && !subresource && request.method === "GET") {
-    const trip = getTrip(resourceId);
+    const trip = await getTrip(resourceId);
     if (!trip) throw new HttpError(404, "NOT_FOUND", "Trip was not found.");
     if (user.role === "driver" && trip.driverId !== user.driverId) throw new HttpError(403, "ACCESS_DENIED", "Your account cannot access this trip.");
     sendJson(response, 200, user.role === "driver" ? sanitizeDriverTrip(trip) : trip);
     return;
   }
   if (resource === "trips" && !resourceId && request.method === "GET") {
-    const trips = listTrips();
+    const trips = await listTrips();
     sendJson(response, 200, user.role === "driver"
       ? trips.filter((trip) => trip.driverId === user.driverId).map(sanitizeDriverTrip)
       : trips);
@@ -1327,58 +1342,58 @@ async function handleApi(request, response, url, session) {
   }
   if (resource === "trips" && !subresource && ["POST", "PUT"].includes(request.method)) {
     if (request.method === "PUT" && !resourceId) throw new HttpError(404, "NOT_FOUND", "Trip was not found.");
-    sendJson(response, request.method === "POST" ? 201 : 200, saveTrip(await readJson(request), resourceId || null));
+    sendJson(response, request.method === "POST" ? 201 : 200, await saveTrip(await readJson(request), resourceId || null));
     return;
   }
   if (resource === "trips" && resourceId && !subresource && request.method === "DELETE") {
-    deleteResource("trips", resourceId);
+    await deleteResource("trips", resourceId);
     sendJson(response, 200, { ok: true });
     return;
   }
   if (resource === "vehicles" && request.method === "GET") {
-    const vehicle = resourceId ? getVehicle(resourceId) : null;
+    const vehicle = resourceId ? await getVehicle(resourceId) : null;
     if (resourceId && !vehicle) throw new HttpError(404, "NOT_FOUND", "Vehicle was not found.");
-    const vehicleIds = user.role === "driver" ? currentDriverVehicleIds(user.driverId) : null;
+    const vehicleIds = user.role === "driver" ? await currentDriverVehicleIds(user.driverId) : null;
     if (resourceId && vehicleIds && !vehicleIds.has(resourceId)) throw new HttpError(403, "ACCESS_DENIED", "Your account cannot access this vehicle.");
-    sendJson(response, 200, resourceId ? vehicle : listVehicles().filter((item) => !vehicleIds || vehicleIds.has(item.id)));
+    sendJson(response, 200, resourceId ? vehicle : (await listVehicles()).filter((item) => !vehicleIds || vehicleIds.has(item.id)));
     return;
   }
   if (resource === "vehicles" && ["POST", "PUT"].includes(request.method) && !subresource) {
     if (request.method === "PUT" && !resourceId) throw new HttpError(404, "NOT_FOUND", "Vehicle was not found.");
-    sendJson(response, request.method === "POST" ? 201 : 200, saveVehicle(await readJson(request), resourceId || null));
+    sendJson(response, request.method === "POST" ? 201 : 200, await saveVehicle(await readJson(request), resourceId || null));
     return;
   }
   if (resource === "drivers" && request.method === "GET") {
-    const driver = resourceId ? getDriver(resourceId) : null;
+    const driver = resourceId ? await getDriver(resourceId) : null;
     if (resourceId && !driver) throw new HttpError(404, "NOT_FOUND", "Driver was not found.");
     if (user.role === "driver" && resourceId && resourceId !== user.driverId) throw new HttpError(403, "ACCESS_DENIED", "Your account cannot access this driver.");
-    sendJson(response, 200, resourceId ? driver : listDrivers().filter((item) => user.role !== "driver" || item.id === user.driverId));
+    sendJson(response, 200, resourceId ? driver : (await listDrivers()).filter((item) => user.role !== "driver" || item.id === user.driverId));
     return;
   }
   if (resource === "drivers" && ["POST", "PUT"].includes(request.method) && !subresource) {
     if (request.method === "PUT" && !resourceId) throw new HttpError(404, "NOT_FOUND", "Driver was not found.");
-    sendJson(response, request.method === "POST" ? 201 : 200, saveDriver(await readJson(request), resourceId || null));
+    sendJson(response, request.method === "POST" ? 201 : 200, await saveDriver(await readJson(request), resourceId || null));
     return;
   }
   if (["vehicles", "drivers"].includes(resource) && resourceId && request.method === "DELETE") {
-    deleteResource(resource, resourceId);
+    await deleteResource(resource, resourceId);
     sendJson(response, 200, { ok: true });
     return;
   }
   if (GENERIC_RESOURCES[resource]) {
     if (request.method === "GET" && !resourceId) {
       if (user.role === "driver") throw new HttpError(403, "ACCESS_DENIED", "Business records are not available to driver accounts.");
-      const records = listGeneric(resource);
+      const records = await listGeneric(resource);
       sendJson(response, 200, records);
       return;
     }
     if (["POST", "PUT"].includes(request.method) && !subresource) {
       if (request.method === "PUT" && !resourceId) throw new HttpError(404, "NOT_FOUND", "Record was not found.");
-      sendJson(response, request.method === "POST" ? 201 : 200, saveGeneric(resource, await readJson(request), resourceId || null));
+      sendJson(response, request.method === "POST" ? 201 : 200, await saveGeneric(resource, await readJson(request), resourceId || null));
       return;
     }
     if (request.method === "DELETE" && resourceId) {
-      deleteResource(resource, resourceId);
+      await deleteResource(resource, resourceId);
       sendJson(response, 200, { ok: true });
       return;
     }
@@ -1427,10 +1442,10 @@ const server = http.createServer(async (request, response) => {
         return;
       }
       if (url.pathname === "/api/auth/session" && request.method === "GET") {
-        await handleApi(request, response, url, findSession(request));
+        await handleApi(request, response, url, await findSession(request));
         return;
       }
-      const session = requireSession(request);
+      const session = await requireSession(request);
       if (!["GET", "HEAD"].includes(request.method)) {
         assertSameOrigin(request);
         assertCsrf(session, request);
@@ -1446,28 +1461,32 @@ const server = http.createServer(async (request, response) => {
     }
     serveStatic(response, url.pathname);
   } catch (error) {
-    const status = error instanceof HttpError ? error.status : error.code === "ERR_SQLITE_ERROR" ? 409 : 500;
+    const conflict = ["ERR_SQLITE_ERROR", "23505", "23503", "23514"].includes(error.code);
+    const status = error instanceof HttpError ? error.status : conflict ? 409 : 500;
     if (!(error instanceof HttpError)) console.error("Request failed.", error);
     if (!response.headersSent) sendJson(response, status, {
       error: error instanceof HttpError ? error.message : "The request could not be completed.",
-      code: error instanceof HttpError ? error.code : error.code === "ERR_SQLITE_ERROR" ? "DATABASE_CONFLICT" : "INTERNAL_ERROR"
+      code: error instanceof HttpError ? error.code : conflict ? "DATABASE_CONFLICT" : "INTERNAL_ERROR"
     });
     else response.destroy(error);
   }
 });
 
-function startServer() {
+async function startServer() {
   try {
-    ensureBootstrapOwner();
+    await initializeDatabase();
+    await seedCounties();
+    await seedFleet();
+    await ensureBootstrapOwner();
   } catch (error) {
-    console.error("Could not initialize the owner login.", error.message);
-    database.close();
+    console.error("Could not initialize the database or owner login.", error.message);
+    await database.close();
     process.exitCode = 1;
     return;
   }
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`GIIRGIIR Transport listening on port ${PORT}`);
-    console.log(`SQLite database: ${DATABASE_PATH}`);
+    console.log(database.kind === "postgres" ? "PostgreSQL database: configured" : `SQLite database: ${DATABASE_PATH}`);
     console.log(`Google Routes API: ${process.env.GOOGLE_MAPS_API_KEY ? "configured" : "not configured (manual distance entry enabled)"}`);
   });
 }
@@ -1475,8 +1494,8 @@ function startServer() {
 startServer();
 
 function shutdown() {
-  server.close(() => {
-    database.close();
+  server.close(async () => {
+    await database.close();
     process.exit(0);
   });
 }

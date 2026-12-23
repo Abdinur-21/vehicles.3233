@@ -8,7 +8,10 @@
   },
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check app.js && node --check translations/en.js && node --check translations/so.js",
+    "check": "node --check server.js && node --check database.js && node --check app.js && node --check translations/en.js && node --check translations/so.js",
     "test": "node --test"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
   }
 }

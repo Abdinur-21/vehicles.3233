@@ -1,6 +1,6 @@
 # GIIRGIIR Transport
 
-GIIRGIIR Transport is a private fleet-management portal built with Node.js and SQLite. It has no third-party runtime packages. Use Node.js 22.13 or newer.
+GIIRGIIR Transport is a private fleet-management portal built with Node.js. It uses SQLite locally and PostgreSQL when `DATABASE_URL` is configured. Use Node.js 22.13 or newer.
 
 ## Run locally
 
@@ -40,17 +40,20 @@ The key is used only by the server and is not sent to the browser. Without a key
 
 Vehicle photo uploads are stored byte-for-byte; the application does not resize or replace uploaded files. The original photos for KDQ-890L and KDW-391G were not present in the project when this feature was implemented, so those records remain marked as needing their originals.
 
-## Prepare a private Render deployment
+## Prepare a free Render and PostgreSQL deployment
 
-The Render Blueprint is in `render.yaml`. It configures one Node web service, a persistent SQLite disk at `/var/data`, a health check, and manual deploys. A persistent disk is not available on Render's free web-service plan; select and review the current paid service and disk pricing before continuing. SQLite must remain on one service instance.
+The Render Blueprint is in `render.yaml`. It configures a free Node web service, a health check, manual deploys, and PostgreSQL storage supplied through `DATABASE_URL`. The app initializes its schema and baseline fleet/counties in the empty PostgreSQL database on first boot. It does not migrate the local SQLite database.
 
-1. Create a **private** Git repository and add this project. The `.gitignore` excludes the local SQLite database and environment files; never force-add either.
-2. In Render, create a Blueprint from that private repository and review the settings from `render.yaml`. Leave automatic deploys disabled until you have verified the service.
-3. Before the first deploy, set `GIIRGIIR_BOOTSTRAP_PASSWORD` in the Render dashboard to a new, unique password of at least 12 characters. Do not place the password in the repository or `render.yaml`.
-4. Deploy the service. The first boot seeds the supplied fleet and counties onto the persistent disk and creates the owner account. Check the Render health check, then open the provided `onrender.com` address and sign in.
-5. Confirm the fleet, account access, English/Somali switching, and mobile layout. Create manager/driver accounts only for authorized staff. Keep a separate encrypted database backup; a persistent disk is not a backup.
+The existing `data\giirgiir.sqlite` working copy is excluded from the deployment source. PostgreSQL setup starts with fresh data and does not import it. Git history is left unchanged.
 
-The public service URL is reachable over the internet, but application records remain behind sign-in. Do not share the owner password. No deployment has been made from this project.
+1. Use a **private** Git repository. Keep the local SQLite database and environment files out of the deployment source.
+2. Create a free PostgreSQL project with a provider such as Supabase. Copy its PostgreSQL **session pooler** connection string and ensure it uses TLS (`sslmode=require`). Keep the connection string private.
+3. In Render, create a free web service from the private repository using `vehicles/render.yaml` as the Blueprint file and `vehicles` as the root directory. The build command is `npm run check`; the start command is `npm start`. Do not add a disk.
+4. Set `DATABASE_URL` to the PostgreSQL connection string and `GIIRGIIR_BOOTSTRAP_PASSWORD` to a new, unique password of at least 12 characters in Render's secret environment settings. Do not put either value in the repository or send secrets in chat. The Blueprint keeps automatic deploys disabled.
+5. Deploy the service. The first boot creates the schema, seeds the baseline fleet and counties, and creates the owner account. Check the `/healthz` endpoint and sign in at the provided `onrender.com` address.
+6. Confirm account access, English/Somali switching, and mobile layout. Create manager/driver accounts only for authorized staff, and keep a separate encrypted database backup.
+
+Without `DATABASE_URL`, the app continues to use its local SQLite database. In production, PostgreSQL connection strings must enable TLS. The public service URL is reachable over the internet, but application records remain behind sign-in. Free-tier availability, quotas, and sleep/pausing behavior depend on the providers' current terms. No deployment has been made from this project.
 
 ## Checks
 
