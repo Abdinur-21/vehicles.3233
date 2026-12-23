@@ -83,6 +83,7 @@ test("private portal enforces role permissions and preserves the fleet baseline"
       ...process.env,
       NODE_ENV: "development",
       PORT: String(port),
+      DATABASE_URL: "",
       GIIRGIIR_DB_PATH: path.join(tempDir, "test.sqlite"),
       GIIRGIIR_BOOTSTRAP_USERNAME: "owner",
       GIIRGIIR_BOOTSTRAP_PASSWORD: "test-owner-password-2026",
